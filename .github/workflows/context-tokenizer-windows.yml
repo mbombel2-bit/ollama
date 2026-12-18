@@ -1,0 +1,117 @@
+name: Context tokenizer Windows build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Ninja
+        shell: pwsh
+        run: choco install -y --no-progress ninja
+
+      - name: Install LLVM-MinGW CPU variant toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "llvm-mingw.zip"
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20240619/llvm-mingw-20240619-ucrt-x86_64.zip" -OutFile $archive
+          Expand-Archive -Path $archive -DestinationPath "C:\Program Files"
+          $install = (Resolve-Path "C:\Program Files\llvm-mingw-*-ucrt-x86_64").Path
+          if (!(Test-Path "$install\bin\x86_64-w64-mingw32-gcc.exe")) {
+            throw "LLVM-MinGW x64 compiler not found"
+          }
+          "$install\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install CUDA 13.0 toolkit components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda-installer.exe"
+          Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/13.0.0/local_installers/cuda_13.0.0_windows.exe" -OutFile $installer
+          $components = @(
+            "cudart_13.0",
+            "nvcc_13.0",
+            "nvml_dev_13.0",
+            "cublas_13.0",
+            "cublas_dev_13.0",
+            "crt_13.0",
+            "nvvm_13.0",
+            "nvptxcompiler_13.0"
+          )
+          $proc = Start-Process -FilePath $installer -ArgumentList (@("-s") + $components) -NoNewWindow -Wait -PassThru
+          if ($proc.ExitCode -notin @(0, 3010)) {
+            throw "CUDA installation failed with exit code $($proc.ExitCode)"
+          }
+          $cuda = (Resolve-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.*" | Sort-Object Path -Descending | Select-Object -First 1).Path
+          if (!(Test-Path "$cuda\bin\nvcc.exe")) {
+            throw "CUDA 13 nvcc.exe not found"
+          }
+          "$cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify Go formatting
+        shell: pwsh
+        run: |
+          $files = @('api/types.go', 'server/routes.go', 'server/routes_debug_test.go')
+          $bad = gofmt -l $files
+          if ($bad) { Write-Error ('Go files require gofmt: ' + ($bad -join ', ')) }
+
+      - name: Run API and server tests
+        shell: pwsh
+        run: go test ./api ./server
+
+      - name: Build full Windows CPU and CUDA 13 runtime
+        shell: pwsh
+        env:
+          CMAKE_GENERATOR: Ninja
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./scripts/build_windows.ps1 cpu cuda13 ollama
+          if ($LASTEXITCODE -ne 0) { throw "Windows runtime build failed: $LASTEXITCODE" }
+
+      - name: Verify complete runtime payload
+        shell: pwsh
+        run: |
+          $required = @(
+            "dist/windows-amd64/ollama.exe",
+            "dist/windows-amd64/lib/ollama/llama-server.exe"
+          )
+          foreach ($file in $required) {
+            if (!(Test-Path $file)) { throw "Missing runtime file: $file" }
+          }
+          $cudaBackend = Get-ChildItem "dist/windows-amd64/lib/ollama" -Directory -Filter "cuda_v13*" -ErrorAction SilentlyContinue
+          if (!$cudaBackend) { throw "CUDA 13 backend payload was not produced" }
+          $cudaDll = Get-ChildItem $cudaBackend.FullName -Recurse -File -Filter "*.dll" -ErrorAction SilentlyContinue
+          if (!$cudaDll) { throw "CUDA 13 backend directory contains no DLLs" }
+
+      - name: Generate SHA-256 manifest
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path "dist/windows-amd64").Path
+          Get-ChildItem $root -Recurse -File | ForEach-Object {
+            $relative = $_.FullName.Substring($root.Length + 1).Replace("\", "/")
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $relative"
+          } | Set-Content "dist/windows-amd64/SHA256SUMS.txt"
+
+      - name: Upload private workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-context-windows-amd64-${{ github.run_id }}
+          path: dist/windows-amd64/**
+          if-no-files-found: error
+          retention-days: 7
