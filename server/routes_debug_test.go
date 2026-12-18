@@ -401,9 +401,9 @@ func TestChatDebugRenderOnly(t *testing.T) {
 						t.Errorf("expected positive input token count, got %d", response.DebugInfo.InputTokens)
 					}
 					wantHash := sha256.Sum256([]byte(response.DebugInfo.RenderedTemplate))
-				if got, want := response.DebugInfo.RenderedTemplateSHA256, hex.EncodeToString(wantHash[:]); got != want {
-					t.Errorf("expected rendered template SHA-256 %s, got %s", want, got)
-				}
+					if got, want := response.DebugInfo.RenderedTemplateSHA256, hex.EncodeToString(wantHash[:]); got != want {
+						t.Errorf("expected rendered template SHA-256 %s, got %s", want, got)
+					}
 
 					if response.Model != tt.request.Model {
 						t.Errorf("expected model %s, got %s", tt.request.Model, response.Model)
