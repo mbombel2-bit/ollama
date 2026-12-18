@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -392,6 +394,16 @@ func TestChatDebugRenderOnly(t *testing.T) {
 					if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 						t.Fatalf("failed to unmarshal response: %v", err)
 					}
+					if response.DebugInfo == nil {
+						t.Fatal("expected debug info in render-only response")
+					}
+					if response.DebugInfo.InputTokens <= 0 {
+						t.Errorf("expected positive input token count, got %d", response.DebugInfo.InputTokens)
+					}
+					wantHash := sha256.Sum256([]byte(response.DebugInfo.RenderedTemplate))
+				if got, want := response.DebugInfo.RenderedTemplateSHA256, hex.EncodeToString(wantHash[:]); got != want {
+					t.Errorf("expected rendered template SHA-256 %s, got %s", want, got)
+				}
 
 					if response.Model != tt.request.Model {
 						t.Errorf("expected model %s, got %s", tt.request.Model, response.Model)

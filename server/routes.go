@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3364,7 +3366,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	truncate := req.Truncate == nil || *req.Truncate
-	if m.IsMLX() {
+	if m.IsMLX() || req.DebugRenderOnly {
+		// Preflight must measure the complete prompt, never a silently truncated one.
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
@@ -3375,14 +3378,23 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
-	// If debug mode is enabled, return the rendered template instead of calling the model
+	// If debug mode is enabled, return the exact rendered prompt and its model-tokenizer count.
+	// This path deliberately uses the same runner tokenizer as inference and never generates output.
 	if req.DebugRenderOnly {
+		tokens, err := r.Tokenize(c.Request.Context(), prompt)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to tokenize rendered prompt: " + err.Error()})
+			return
+		}
+		promptHash := sha256.Sum256([]byte(prompt))
 		c.JSON(http.StatusOK, api.ChatResponse{
 			Model:     req.Model,
 			CreatedAt: time.Now().UTC(),
 			DebugInfo: &api.DebugInfo{
-				RenderedTemplate: prompt,
-				ImageCount:       len(media),
+				RenderedTemplate:       prompt,
+				RenderedTemplateSHA256: hex.EncodeToString(promptHash[:]),
+				ImageCount:             len(media),
+				InputTokens:            len(tokens),
 			},
 		})
 		return
@@ -3547,13 +3559,17 @@ func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, 
 
 func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time) {
 	truncate := req.Truncate == nil || *req.Truncate
+	if req.DebugRenderOnly {
+		// Preserve every message so preflight counts the full rendered prompt.
+		truncate = false
+	}
 	nativeReq, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
 		Messages:    msgs,
 		Tools:       req.Tools,
 		Format:      req.Format,
 		Options:     opts,
 		Think:       req.Think,
-		Shift:       req.Shift == nil || *req.Shift,
+		Shift:       !req.DebugRenderOnly && (req.Shift == nil || *req.Shift),
 		Logprobs:    req.Logprobs,
 		TopLogprobs: req.TopLogprobs,
 	}, truncate)
@@ -3580,12 +3596,21 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 			return
 		}
 
+		tokens, err := r.Tokenize(c.Request.Context(), prompt)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to tokenize rendered prompt: " + err.Error()})
+			return
+		}
+
+		promptHash := sha256.Sum256([]byte(prompt))
 		c.JSON(http.StatusOK, api.ChatResponse{
 			Model:     req.Model,
 			CreatedAt: time.Now().UTC(),
 			DebugInfo: &api.DebugInfo{
-				RenderedTemplate: prompt,
-				ImageCount:       countChatImages(msgs),
+				RenderedTemplate:       prompt,
+				RenderedTemplateSHA256: hex.EncodeToString(promptHash[:]),
+				ImageCount:             countChatImages(msgs),
+				InputTokens:            len(tokens),
 			},
 		})
 		return
