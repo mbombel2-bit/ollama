@@ -8,7 +8,9 @@ permissions:
 
 jobs:
   test-and-build:
-    runs-on: windows-latest
+    # CUDA 13.0 rejects the VS 2026 compiler bundled with windows-latest.
+    # Windows Server 2022 provides the supported Visual Studio 2022 toolchain.
+    runs-on: windows-2022
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
